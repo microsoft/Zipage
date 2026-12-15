@@ -43,14 +43,25 @@ While achieving over 95% of the performance of vLLM, Zipage more than doubled it
 
 Environment
 
+- Python >= 3.12
+- CUDA 12.8+; PyTorch >= 2.6 (tested: PyTorch 2.14.1 + cu132)
+- Triton >= 3.2 (tested: 3.9.0; compression kernels no longer use `make_block_ptr`)
+- transformers >= 5.18.0 (required for `qwen3_5` / `minicpmv4_7` configs; tested: 5.26.0)
+- flash-attn >= 2.6.0 (tested: 2.8.3.post2), safetensors >= 0.4.0
+- `Qwen3.5` / `MiniCPM-V-4.7` hybrid text backbones run with a pure-PyTorch
+  GatedDeltaNet fallback; no `flash-linear-attention` installation is required.
+  They currently require `tensor_parallel_size=1`, `enforce_eager=True`, and
+  prefix caching is automatically disabled.
+
 ```
 conda create --name zipage python=3.12
 conda activate zipage
 
-# CUDA 12.8
-pip install torch==2.9.0 torchvision==0.24.0 torchaudio==2.9.0 --index-url https://download.pytorch.org/whl/cu128
+# CUDA 12.8+ (choose the wheel index matching your driver)
+pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
 
-pip install flash-attn --no-build-isolation
+pip install "triton>=3.2.0" "transformers>=5.18.0" "safetensors>=0.4.0"
+pip install "flash-attn>=2.6.0" --no-build-isolation
 ```
 
 Install
