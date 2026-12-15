@@ -21,7 +21,7 @@ setup(
     python_requires=">=3.12",
     install_requires=[
         "torch>=2.6.0",
-        "triton>=3.2.0",
+        "triton>=3.9.0",
         "transformers>=5.18.0",
         "safetensors>=0.4.0",
         "flash-attn>=2.6.0",
