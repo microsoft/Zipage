@@ -7,6 +7,8 @@
 
 A high-concurrency LLM offline inference engine based on PagedAttention and KV cache compression.
 
+For long-term support and additional features, please see [LiaoMengqi/zipage](https://github.com/LiaoMengqi/zipage)
+
 ## Key Features
 
 * **High Concurrency** - This project builds on PagedAttention and supports KV cache compression. The memory required for each request remains **constant**, thereby sustaining high concurrency.
