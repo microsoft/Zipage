@@ -40,6 +40,16 @@ class ModelRunner:
     ):
         self.config = config
         hf_config = config.hf_config
+        layer_types = getattr(hf_config, "layer_types", None) or []
+        self.is_hybrid = "linear_attention" in layer_types
+        self.num_kv_layers = (
+            sum(1 for t in layer_types if t != "linear_attention")
+            if layer_types else hf_config.num_hidden_layers
+        )
+        if self.is_hybrid and not config.enforce_eager:
+            raise ValueError(
+                "hybrid linear/full attention models require enforce_eager=True"
+            )
         self.block_size = config.kvcache_block_size
         self.max_blocks_per_seq = config.max_cache_blocks_per_seq + 1
         self.enforce_eager = config.enforce_eager
@@ -214,6 +224,8 @@ class ModelRunner:
         )
         seqs = [Sequence([0] * max_model_len) for _ in range(num_seqs)]
         self.run(seqs, True)
+        if self.is_hybrid:
+            self.free_request_states([seq.request_id for seq in seqs])
         torch.cuda.empty_cache()
 
     def allocate_kv_cache(self, query_cache_len=16, max_block_perseq=8):
@@ -227,9 +239,10 @@ class ModelRunner:
 
         assert hf_config.num_attention_heads % self.world_size == 0
         num_q_heads = hf_config.num_attention_heads // self.world_size
+        num_kv_layers = self.num_kv_layers
 
         block_bytes = (
-            hf_config.num_hidden_layers
+            num_kv_layers
             * self.block_size
             * num_kv_heads
             * (2 * hf_config.head_dim + self.use_global_score)
@@ -237,17 +250,34 @@ class ModelRunner:
         )
 
         query_cache_bytes = (
-            hf_config.num_hidden_layers
+            num_kv_layers
             * query_cache_len
             * num_q_heads
             * hf_config.head_dim
             * hf_config.torch_dtype.itemsize
         )
+        linear_state_bytes = 0
+        if self.is_hybrid:
+            layer_types = getattr(hf_config, "layer_types", None) or []
+            n_lin = sum(1 for t in layer_types if t == "linear_attention")
+            key_dim = hf_config.linear_num_key_heads * hf_config.linear_key_head_dim
+            value_dim = hf_config.linear_num_value_heads * hf_config.linear_value_head_dim
+            conv_dim = key_dim * 2 + value_dim
+            state_bytes = (
+                hf_config.linear_num_value_heads
+                * hf_config.linear_key_head_dim
+                * hf_config.linear_value_head_dim
+                * 4
+                + conv_dim
+                * max(hf_config.linear_conv_kernel_dim - 1, 0)
+                * hf_config.torch_dtype.itemsize
+            )
+            linear_state_bytes = n_lin * state_bytes
         available_bytes = int(
             total * config.gpu_memory_utilization - used - peak + current
         )
         max_concurrency = available_bytes // (
-            block_bytes * max_block_perseq + query_cache_bytes
+            block_bytes * max_block_perseq + query_cache_bytes + linear_state_bytes
         )
         config.max_concurrency = min(config.max_num_seqs, max_concurrency)
 
@@ -275,7 +305,7 @@ class ModelRunner:
         assert config.num_kvcache_blocks > 0
 
         self.query_cache = torch.empty(
-            hf_config.num_hidden_layers,
+            num_kv_layers,
             config.max_concurrency,
             query_cache_len,
             num_q_heads,
@@ -284,7 +314,7 @@ class ModelRunner:
 
         self.kv_cache = torch.empty(
             2,
-            hf_config.num_hidden_layers,
+            num_kv_layers,
             config.num_kvcache_blocks,
             self.block_size,
             num_kv_heads,
@@ -292,7 +322,7 @@ class ModelRunner:
         )
         if self.use_global_score:
             self.score_cache = torch.empty(
-                hf_config.num_hidden_layers,
+                num_kv_layers,
                 config.num_kvcache_blocks,
                 self.block_size,
                 num_kv_heads,
@@ -305,6 +335,14 @@ class ModelRunner:
                 module.v_cache = self.kv_cache[1, layer_id]
                 module.q_cache = self.query_cache[layer_id]
                 layer_id += 1
+
+    def free_request_states(self, request_ids):
+        if not request_ids:
+            return
+        if hasattr(self.model, "model") and hasattr(
+            self.model.model, "clear_request_states"
+        ):
+            self.model.model.clear_request_states(request_ids)
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
@@ -359,6 +397,10 @@ class ModelRunner:
         slot_mapping = []
         query_slot_mapping = []
         block_tables = None
+        if self.is_hybrid:
+            self.free_request_states(
+                [seq.request_id for seq in seqs if seq.num_cached_tokens == 0]
+            )
         for seq in seqs:
             seqlen = len(seq)
             input_ids.extend(seq[seq.num_cached_tokens :])
@@ -418,6 +460,7 @@ class ModelRunner:
             query_slot_mapping=query_slot_mapping,
             context_lens=None,
             block_tables=block_tables,
+            seq_ids=[seq.request_id for seq in seqs],
         )
         return input_ids, positions
 
@@ -463,7 +506,7 @@ class ModelRunner:
             ).cuda(non_blocking=True)
             # self.compress_stream.synchronize()
 
-            for layer_id in range(0, len(self.model.model.layers), self.layer_stride):
+            for layer_id in range(0, self.num_kv_layers, self.layer_stride):
                 k_cache = self.kv_cache[0, layer_id : layer_id + self.layer_stride]
                 v_cache = self.kv_cache[1, layer_id : layer_id + self.layer_stride]
                 query_cache = self.query_cache[layer_id : layer_id + self.layer_stride]
@@ -671,6 +714,7 @@ class ModelRunner:
             context_lens=context_lens,
             block_tables=block_tables,
             query_slot_mapping=query_slot_mapping,
+            seq_ids=[seq.request_id for seq in seqs],
         )
         return input_ids, positions
 

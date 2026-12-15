@@ -65,17 +65,20 @@ def attention_score_kernel(
 
     num_q_blocks = tl.cdiv(QUERY_CACHE_LEN, BLOCK_M)
 
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    offs_d = tl.arange(0, BLOCK_DMODEL)
+    dmask = offs_d < ACTUAL_BLOCK_DMODEL
     for q_id in range(num_q_blocks):
-
-        Q_block_ptr = tl.make_block_ptr(
-            base=Q_base,
-            shape=(QUERY_CACHE_LEN, ACTUAL_BLOCK_DMODEL),
-            strides=(stride_qc, stride_qd),
-            offsets=(q_id * BLOCK_M, 0),
-            block_shape=(BLOCK_M, BLOCK_DMODEL),
-            order=(1, 0),
+        q_rows = q_id * BLOCK_M + offs_m
+        q_mask = (q_rows < QUERY_CACHE_LEN)[:, None] & dmask[None, :]
+        q = tl.load(
+            Q_base
+            + q_rows[:, None] * stride_qc
+            + offs_d[None, :] * stride_qd,
+            mask=q_mask,
+            other=0.0,
         )
-        q = tl.load(Q_block_ptr, boundary_check=(0, 1))
 
         block_id = tl.load(block_table_ptr + bsz * stride_tb + block_idx * stride_tn)
         if not block_id == -1:
@@ -98,19 +101,18 @@ def attention_score_kernel(
                 + layer_id * stride_ky
             )
             for K_OFFSET in range(0, BLOCK_SIZE, BLOCK_N):
-                K_block_ptr = tl.make_block_ptr(
-                    base=k_base,
-                    shape=(ACTUAL_BLOCK_DMODEL, BLOCK_SIZE),
-                    strides=(stride_kd, stride_kc),
-                    offsets=(0, K_OFFSET),
-                    block_shape=(BLOCK_DMODEL, BLOCK_N),
-                    order=(0, 1),
+                cols = K_OFFSET + offs_n
+                k = tl.load(
+                    k_base
+                    + offs_d[:, None] * stride_kd
+                    + cols[None, :] * stride_kc,
+                    mask=dmask[:, None] & (cols < BLOCK_SIZE)[None, :],
+                    other=0.0,
                 )
-                k = tl.load(K_block_ptr, boundary_check=(0, 1))
                 qk = tl.dot(q, k)
                 qk = qk * softmax_scale
                 if last_block:
-                    col_index = (K_OFFSET + tl.arange(0, BLOCK_N))[None, :]
+                    col_index = cols[None, :]
                     raw_index = tl.arange(
                         BLOCK_SIZE - QUERY_CACHE_LEN,
                         BLOCK_SIZE - QUERY_CACHE_LEN + BLOCK_M,
@@ -118,16 +120,16 @@ def attention_score_kernel(
                     raw_index = raw_index + q_id * BLOCK_M
                     mask = col_index > raw_index
                     qk = tl.where(mask, -float("inf"), qk)
-                qk_block_ptr = tl.make_block_ptr(
-                    base=qk_base,
-                    shape=(QUERY_CACHE_LEN, BLOCK_SIZE),
-                    strides=(stride_sc, stride_sd),
-                    offsets=(q_id * BLOCK_M, K_OFFSET),
-                    block_shape=(BLOCK_M, BLOCK_N),
-                    order=(1, 0),
+                qk_mask = (q_rows < QUERY_CACHE_LEN)[:, None] & (
+                    cols < BLOCK_SIZE
+                )[None, :]
+                tl.store(
+                    qk_base
+                    + q_rows[:, None] * stride_sc
+                    + cols[None, :] * stride_sd,
+                    qk.to(q.dtype),
+                    mask=qk_mask,
                 )
-                qk = qk.to(q.dtype)
-                tl.store(qk_block_ptr, qk, boundary_check=(0, 1))
 
 
 def attention_score(

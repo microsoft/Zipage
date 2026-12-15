@@ -13,6 +13,7 @@ class Context:
     query_slot_mapping: torch.Tensor | None = None
     context_lens: torch.Tensor | None = None
     block_tables: torch.Tensor | None = None
+    seq_ids: list[int] | None = None
 
 
 _CONTEXT = Context()
@@ -32,6 +33,7 @@ def set_context(
     query_slot_mapping=None,
     context_lens=None,
     block_tables=None,
+    seq_ids=None,
 ):
     global _CONTEXT
     _CONTEXT = Context(
@@ -44,6 +46,7 @@ def set_context(
         query_slot_mapping,
         context_lens,
         block_tables,
+        seq_ids,
     )
 
 

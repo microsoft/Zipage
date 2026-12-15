@@ -1,5 +1,6 @@
 import os
 from dataclasses import dataclass
+import torch
 from transformers import AutoConfig
 
 
@@ -51,7 +52,41 @@ class Config:
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
-        self.hf_config = AutoConfig.from_pretrained(self.model)
+        hf_config = AutoConfig.from_pretrained(self.model)
+        # Multimodal wrappers (Qwen3.5, MiniCPM-V-4.7) keep the language
+        # decoder under text_config; Zipage runs the text backbone here.
+        text_config = getattr(hf_config, "text_config", None)
+        if text_config is not None:
+            if getattr(text_config, "torch_dtype", None) is None:
+                dtype = getattr(hf_config, "torch_dtype", None) or getattr(
+                    text_config, "dtype", None
+                ) or torch.bfloat16
+                if isinstance(dtype, str):
+                    dtype = getattr(torch, dtype)
+                text_config.torch_dtype = dtype
+            for attr in ("eos_token_id", "pad_token_id", "bos_token_id"):
+                if getattr(text_config, attr, None) is None and getattr(
+                    hf_config, attr, None
+                ) is not None:
+                    setattr(text_config, attr, getattr(hf_config, attr))
+            hf_config = text_config
+        elif getattr(hf_config, "torch_dtype", None) is None:
+            hf_config.torch_dtype = getattr(hf_config, "dtype", None) or torch.bfloat16
+        self.hf_config = hf_config
+        layer_types = getattr(hf_config, "layer_types", None) or []
+        self.is_hybrid = "linear_attention" in layer_types
+        if self.is_hybrid:
+            if self.tensor_parallel_size > 1:
+                raise ValueError(
+                    "hybrid linear/full attention models currently require "
+                    "tensor_parallel_size=1"
+                )
+            if self.enable_prefix_cache:
+                print(
+                    "[zipage] disabling prefix cache for hybrid "
+                    "linear-attention model (recurrent state is per-sequence)"
+                )
+                self.enable_prefix_cache = False
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)
         assert self.max_num_batched_tokens >= self.max_model_len
         assert self.max_cache_blocks_per_seq >= 1

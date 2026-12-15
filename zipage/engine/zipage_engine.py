@@ -71,6 +71,9 @@ class LLMEngine:
         atexit.register(self.exit)
 
     def exit(self):
+        if getattr(self, "_exited", False):
+            return
+        self._exited = True
         self.executor.shutdown(wait=True)
         self.model_runner.call("exit")
         del self.model_runner
@@ -131,6 +134,8 @@ class LLMEngine:
             for seq in seqs
             if seq.is_finished
         ]
+        if outputs and hasattr(self.model_runner, "free_request_states"):
+            self.model_runner.free_request_states([o[0] for o in outputs])
         num_tokens = sum(len(seq) for seq in seqs) if is_prefill else -len(seqs)
         return outputs, num_tokens
 
@@ -182,6 +187,8 @@ class LLMEngine:
             for seq in run_seqs
             if seq.is_finished
         ]
+        if outputs and hasattr(self.model_runner, "free_request_states"):
+            self.model_runner.free_request_states([o[0] for o in outputs])
         num_tokens = sum(len(seq) for seq in run_seqs) if is_prefill else -len(run_seqs)
         return outputs, num_tokens
 
@@ -240,8 +247,10 @@ class LLMEngine:
         sampling_params: SamplingParams | list[SamplingParams],
         use_tqdm: bool = True,
     ) -> list[str]:
-        if use_tqdm:
-            pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True)
+        pbar = (
+            tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True)
+            if use_tqdm else None
+        )
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(prompts)
         for prompt, sp in zip(prompts, sampling_params):
@@ -263,12 +272,13 @@ class LLMEngine:
             else:
                 decode_throughput = -num_tokens / (current_time - dt)
                 dt = current_time
-            pbar.set_postfix(
-                {
-                    "Prefill": f"{int(prefill_throughput)}tok/s",
-                    "Decode": f"{int(decode_throughput)}tok/s",
-                }
-            )
+            if pbar is not None:
+                pbar.set_postfix(
+                    {
+                        "Prefill": f"{int(prefill_throughput)}tok/s",
+                        "Decode": f"{int(decode_throughput)}tok/s",
+                    }
+                )
             self.log_step(
                 current_time - start_time,
                 len(self.scheduler.running),

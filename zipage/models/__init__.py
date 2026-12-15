@@ -15,7 +15,11 @@ def AutoModelForCausalLM(config):
         from .llama import LlamaForCausalLM
 
         return LlamaForCausalLM(config)
+    elif config.model_type in ("qwen3_5_text", "qwen3_5"):
+        from .qwen3_5 import Qwen3_5ForCausalLM
+
+        return Qwen3_5ForCausalLM(config)
     else:
-        raise ValueError(f"Unsupported method: {config.method}")
+        raise ValueError(f"Unsupported model_type: {config.model_type}")
 
 __all__ = ["AutoModelForCausalLM"]

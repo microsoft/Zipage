@@ -50,34 +50,37 @@ def raw_redudancy_score_kernel(
     if not n_block_id == -1:
         if n_block_id < 0:
             n_block_id = -n_block_id - 2
+        offs_d = tl.arange(0, head_dim)
+        offs_m = tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, BLOCK_N)
+        n_key_base = (
+            key_cache_ptr
+            + n_block_id * stride_kb
+            + head_idx * stride_kh
+            + layer_id * stride_ky
+        )
+        n_norm_base = (
+            key_norm_ptr
+            + batch_idx * stride_nz
+            + head_idx * stride_nh
+            + n_block_idx * stride_nb
+            + layer_id * stride_ny
+        )
         for n_block_offset in range(0, block_size, BLOCK_N):
-            n_key_ptr = tl.make_block_ptr(
-                base=key_cache_ptr
-                + n_block_id * stride_kb
-                + head_idx * stride_kh
-                + layer_id * stride_ky,
-                shape=(head_dim, block_size),
-                strides=(stride_kd, stride_kl),
-                offsets=(0, n_block_offset),
-                block_shape=(head_dim, BLOCK_N),
-                order=(0, 1),
+            n_cols = n_block_offset + offs_n
+            n_mask = n_cols < block_size
+            n_key = tl.load(
+                n_key_base
+                + offs_d[:, None] * stride_kd
+                + n_cols[None, :] * stride_kl,
+                mask=n_mask[None, :],
+                other=0.0,
             )
-            n_key = tl.load(n_key_ptr, boundary_check=(1,))
-            n_norm_ptr = tl.make_block_ptr(
-                base=key_norm_ptr
-                + batch_idx * stride_nz
-                + head_idx * stride_nh
-                + n_block_idx * stride_nb
-                + layer_id * stride_ny,
-                shape=(1, block_size),
-                strides=(1, stride_nl),
-                offsets=(0, n_block_offset),
-                block_shape=(1, BLOCK_N),
-                order=(0, 1),
+            n_norm = tl.load(
+                n_norm_base + n_cols * stride_nl, mask=n_mask, other=1.0
             )
-            n_norm = tl.load(n_norm_ptr, boundary_check=(0,))
-            n_key = n_key / (n_norm)
-            zo = tl.zeros((1, BLOCK_N), dtype=tl.int1)
+            n_key = n_key / n_norm[None, :]
+            zo = tl.zeros((BLOCK_N,), dtype=tl.int1)
             for m_block_idx in range(max_num_blocks_per_seq - 1, -1, -1):
                 m_block_id = tl.load(
                     block_table_ptr + batch_idx * stride_tz + m_block_idx * stride_tb
@@ -85,75 +88,68 @@ def raw_redudancy_score_kernel(
                 if not m_block_id == -1:
                     if m_block_id < 0:
                         m_block_id = -m_block_id - 2
+                    m_key_base = (
+                        key_cache_ptr
+                        + m_block_id * stride_kb
+                        + head_idx * stride_kh
+                        + layer_id * stride_ky
+                    )
+                    m_norm_base = (
+                        key_norm_ptr
+                        + batch_idx * stride_nz
+                        + head_idx * stride_nh
+                        + m_block_idx * stride_nb
+                        + layer_id * stride_ny
+                    )
+                    s_base = (
+                        similarity_cos_ptr
+                        + batch_idx * stride_sz
+                        + head_idx * stride_sh
+                        + m_block_idx * stride_sb
+                        + layer_id * stride_sy
+                        + n_block_idx * stride_sn
+                    )
                     for m_block_offset in range(block_size - BLOCK_M, -1, -BLOCK_M):
-                        m_key_ptr = tl.make_block_ptr(
-                            base=key_cache_ptr
-                            + m_block_id * stride_kb
-                            + head_idx * stride_kh
-                            + layer_id * stride_ky,
-                            shape=(block_size, head_dim),
-                            strides=(stride_kl, stride_kd),
-                            offsets=(m_block_offset, 0),
-                            block_shape=(BLOCK_M, head_dim),
-                            order=(1, 0),
+                        m_rows = m_block_offset + offs_m
+                        m_mask = m_rows < block_size
+                        m_key = tl.load(
+                            m_key_base
+                            + m_rows[:, None] * stride_kl
+                            + offs_d[None, :] * stride_kd,
+                            mask=m_mask[:, None],
+                            other=0.0,
                         )
-                        m_key = tl.load(m_key_ptr, boundary_check=(0,))
                         raw_dtype = m_key.dtype
-                        m_norm_ptr = tl.make_block_ptr(
-                            base=key_norm_ptr
-                            + batch_idx * stride_nz
-                            + head_idx * stride_nh
-                            + m_block_idx * stride_nb
-                            + layer_id * stride_ny,
-                            shape=(block_size, 1),
-                            strides=(stride_nl, 1),
-                            offsets=(m_block_offset, 0),
-                            block_shape=(BLOCK_M, 1),
-                            order=(1, 0),
+                        m_norm = tl.load(
+                            m_norm_base + m_rows * stride_nl,
+                            mask=m_mask,
+                            other=1.0,
                         )
-                        m_norm = tl.load(m_norm_ptr, boundary_check=(0,))
-                        m_key = m_key / (m_norm)
+                        m_key = m_key / m_norm[:, None]
                         similarity = tl.dot(m_key, n_key)
                         if m_block_idx == n_block_idx:
-                            m_indices = m_block_offset + tl.arange(0, BLOCK_M)[:, None]
-                            n_indices = n_block_offset + tl.arange(0, BLOCK_N)[None, :]
-                            same_key_mask = m_indices == n_indices
+                            same_key_mask = m_rows[:, None] == n_cols[None, :]
                             similarity = tl.where(same_key_mask, 0.0, similarity)
-                        threshold_mask = ((similarity > threshold) & (~zo)).to(tl.int1)
-                        row_indices = tl.arange(0, BLOCK_M)[:, None]
+                        threshold_mask = (
+                            (similarity > threshold) & (~zo[None, :])
+                        ).to(tl.int1)
+                        row_indices = offs_m[:, None]
                         max_idx_per_col = tl.max(
-                            tl.where(
-                                threshold_mask,
-                                row_indices,
-                                -1,
-                            ),
-                            axis=0,
-                            keep_dims=True,
+                            tl.where(threshold_mask, row_indices, -1), axis=0
                         )
-                        last_threshold_mask = row_indices == max_idx_per_col
+                        last_threshold_mask = row_indices == max_idx_per_col[None, :]
                         similarity = tl.where(last_threshold_mask, 0.0, similarity)
-                        similarity = tl.sum(similarity, axis=1, keep_dims=True)
-                        last_threshold_mask = tl.max(
-                            last_threshold_mask, axis=0, keep_dims=True
+                        similarity = tl.sum(similarity, axis=1)
+                        zo = (tl.max(last_threshold_mask.to(tl.int32), axis=0) > 0) | zo
+                        s_val = tl.load(
+                            s_base + m_rows * stride_sl, mask=m_mask, other=0.0
                         )
-                        zo = (last_threshold_mask).to(tl.int1) | zo
-                        s_ptr = tl.make_block_ptr(
-                            base=similarity_cos_ptr
-                            + batch_idx * stride_sz
-                            + head_idx * stride_sh
-                            + m_block_idx * stride_sb
-                            + layer_id * stride_sy
-                            + n_block_idx * stride_sn,
-                            shape=(block_size, 1),
-                            strides=(stride_sl, 1),
-                            offsets=(m_block_offset, 0),
-                            block_shape=(BLOCK_M, 1),
-                            order=(1, 0),
+                        s_val = similarity + s_val
+                        tl.store(
+                            s_base + m_rows * stride_sl,
+                            s_val.to(raw_dtype),
+                            mask=m_mask,
                         )
-                        s = tl.load(s_ptr, boundary_check=(0,))
-                        s = similarity + s
-                        tl.store(s_ptr, s.to(raw_dtype), boundary_check=(0,))
-
 
 def raw_redudancy_score(
     key_cache: torch.Tensor,
