@@ -37,36 +37,34 @@ def norm_kernel(
     if not block_id == -1:
         if block_id < 0:
             block_id = -block_id - 2
+        offs_s = tl.arange(0, BLOCK_S)
+        offs_d = tl.arange(0, head_dim)
         for block_offset in range(0, block_size, BLOCK_S):
-            key_ptr = tl.make_block_ptr(
-                base=key_cache_ptr
+            rows = block_offset + offs_s
+            rm = rows < block_size
+            key = tl.load(
+                key_cache_ptr
                 + block_id * stride_kb
                 + head_idx * stride_kh
-                + layer_id * stride_ky,
-                shape=(block_size, head_dim),
-                strides=(stride_kl, stride_kd),
-                offsets=(block_offset, 0),
-                block_shape=(BLOCK_S, head_dim),
-                order=(1, 0),
+                + layer_id * stride_ky
+                + rows[:, None] * stride_kl
+                + offs_d[None, :] * stride_kd,
+                mask=rm[:, None],
+                other=0.0,
             )
-            key = tl.load(key_ptr, boundary_check=(0,))
             raw_dtype = key.dtype
             key = key.to(tl.float32)
-            norm_val = tl.sqrt(tl.sum(key * key, axis=1))
-            norm_val = norm_val.to(raw_dtype)
-            norm_ptr = tl.make_block_ptr(
-                base=key_norm_ptr
+            norm_val = tl.sqrt(tl.sum(key * key, axis=1)).to(raw_dtype)
+            tl.store(
+                key_norm_ptr
                 + batch_idx * stride_nz
                 + head_idx * stride_nh
                 + block_idx * stride_nb
-                + layer_id * stride_ny,
-                shape=(block_size,),
-                strides=(stride_nl,),
-                offsets=(block_offset,),
-                block_shape=(BLOCK_S,),
-                order=(0,),
+                + layer_id * stride_ny
+                + rows * stride_nl,
+                norm_val,
+                mask=rm,
             )
-            tl.store(norm_ptr, norm_val, boundary_check=(0,))
 
 
 def key_norm(

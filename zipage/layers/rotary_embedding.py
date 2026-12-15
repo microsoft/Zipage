@@ -2,7 +2,7 @@ import torch
 from torch import nn
 import math
 
-_rope_cache = None
+_rope_cache = {}
 
 
 def apply_rotary_emb(
@@ -16,7 +16,7 @@ def apply_rotary_emb(
     return torch.cat((y1, y2), dim=-1).to(x.dtype)
 
 
-def _compute_default_rope_parameters(base, dim) -> tuple["torch.Tensor", float]:
+def _compute_default_rope_parameters(base, dim, **kwargs) -> tuple["torch.Tensor", float]:
     attention_factor = 1.0
     inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
     return inv_freq, attention_factor
@@ -111,8 +111,10 @@ def get_rope(
     rope_scaling: dict | None = None,
 ):
     global _rope_cache
-    if _rope_cache is None:
-        _rope_cache = RotaryEmbedding(
+    key = (head_size, rotary_dim, max_position, base,
+           repr(rope_scaling))
+    if key not in _rope_cache:
+        _rope_cache[key] = RotaryEmbedding(
             head_size, rotary_dim, max_position, base, rope_scaling=rope_scaling
         )
-    return _rope_cache
+    return _rope_cache[key]
